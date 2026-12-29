@@ -126,6 +126,78 @@ export function SimpleDashboard({
     cpu: false,
   });
 
+  const applyPickedFolder = (
+    kind: 'launcher' | 'game',
+    folderPath: string,
+    exes: string[],
+    isFullPath: boolean
+  ) => {
+    const folderBase = (p: string) =>
+      p.trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop()?.toLowerCase() ?? '';
+    const hasDrive = (p: string) => /^[a-zA-Z]:[\\/]/.test(p.trim());
+
+    const prevFolder = kind === 'launcher' ? config.launcherFolder : config.gameFolder;
+    const prevExe = kind === 'launcher' ? config.launcherExe : config.gameExe;
+    const prevExeLeaf = prevExe.trim().split(/[\\/]/).pop()?.toLowerCase() ?? '';
+
+    const keepExistingFullPath =
+      !isFullPath &&
+      hasDrive(prevFolder) &&
+      folderBase(prevFolder) === folderBase(folderPath);
+    const nextFolder = keepExistingFullPath ? prevFolder : folderPath;
+
+    const exeStillExists =
+      prevExeLeaf !== '' && exes.some((e) => e.toLowerCase() === prevExeLeaf);
+    const nextExe =
+      exes.length === 1 ? exes[0] : exeStillExists ? prevExe : '';
+
+    if (kind === 'launcher') {
+      onLauncherExesFound(exes);
+      onChangeConfig({
+        launcherFolder: nextFolder,
+        launcherExe: nextExe,
+        scanFolderForGpu: true,
+      });
+      setLauncherNotice(
+        isFullPath
+          ? `Pasta "${folderPath}" selecionada (${exes.length} .exe encontrado${exes.length === 1 ? '' : 's'}).`
+          : `Pasta "${folderPath}" selecionada (${exes.length} .exe encontrado${exes.length === 1 ? '' : 's'}). ${keepExistingFullPath ? 'Caminho completo mantido.' : 'Como o navegador não informa o caminho completo (C:\\...), cole o caminho completo aqui ou escolha no .exe / prompt da .bat.'}`
+      );
+    } else {
+      onGameExesFound(exes);
+      onChangeConfig({
+        gameFolder: nextFolder,
+        gameExe: nextExe,
+        scanFolderForGpu: true,
+      });
+      setGameNotice(
+        isFullPath
+          ? `Pasta "${folderPath}" selecionada (${exes.length} .exe encontrado${exes.length === 1 ? '' : 's'}).`
+          : `Pasta "${folderPath}" selecionada (${exes.length} .exe encontrado${exes.length === 1 ? '' : 's'}). ${keepExistingFullPath ? 'Caminho completo mantido.' : 'Como o navegador não informa o caminho completo (C:\\...), cole o caminho completo aqui ou escolha no .exe / prompt da .bat.'}`
+      );
+    }
+  };
+
+  const handleBrowseFolder = async (kind: 'launcher' | 'game') => {
+    const pickFolder = window.modoJogoDesktop?.pickFolder;
+    if (pickFolder) {
+      try {
+        const result = await pickFolder();
+        if (!result.canceled && result.folderPath) {
+          applyPickedFolder(kind, result.folderPath, result.exes ?? [], true);
+        }
+        return;
+      } catch {
+        // Fallback to hidden directory input below
+      }
+    }
+    if (kind === 'launcher') {
+      launcherFolderInputRef.current?.click();
+    } else {
+      gameFolderInputRef.current?.click();
+    }
+  };
+
   const scanSelectedFolder = (
     kind: 'launcher' | 'game',
     files: FileList | null
@@ -137,45 +209,19 @@ export function SimpleDashboard({
     const folderName = firstRel.split('/')[0] || files[0].name;
     const exes: string[] = [];
     const seen = new Set<string>();
+    const skipPattern = /^(unins|crash|vc_redist|dxsetup)/i;
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
-      if (f.name.toLowerCase().endsWith('.exe')) {
+      if (f.name.toLowerCase().endsWith('.exe') && !skipPattern.test(f.name)) {
         const lower = f.name.toLowerCase();
         if (!seen.has(lower)) {
           seen.add(lower);
           exes.push(f.name);
         }
       }
-      if (exes.length >= 25) break;
+      if (exes.length >= 40) break;
     }
-    const hasDrive = (p: string) => /^[a-zA-Z]:\\/.test(p.trim());
-    if (kind === 'launcher') {
-      onLauncherExesFound(exes);
-      onChangeConfig({
-        launcherFolder: hasDrive(config.launcherFolder)
-          ? config.launcherFolder
-          : folderName,
-        scanFolderForGpu: true,
-        ...(exes.length === 1 ? { launcherExe: exes[0] } : {}),
-      });
-      setLauncherNotice(
-        `Pasta "${folderName}" selecionada (${exes.length} .exe encontrado${exes.length === 1 ? '' : 's'}). Marque abaixo qual deseja usar.`
-      );
-    } else {
-      onGameExesFound(exes);
-      onChangeConfig({
-        gameFolder: hasDrive(config.gameFolder)
-          ? config.gameFolder
-          : folderName,
-        scanFolderForGpu: true,
-        ...(exes.length === 1 && !config.gameExe.trim()
-          ? { gameExe: exes[0] }
-          : {}),
-      });
-      setGameNotice(
-        `Pasta "${folderName}" selecionada (${exes.length} .exe encontrado${exes.length === 1 ? '' : 's'}). Marque abaixo qual deseja usar.`
-      );
-    }
+    applyPickedFolder(kind, folderName, exes, false);
   };
 
   const toggleOpen = (pillar: PillarId) => {
@@ -545,7 +591,7 @@ export function SimpleDashboard({
                   />
                   <button
                     type="button"
-                    onClick={() => launcherFolderInputRef.current?.click()}
+                    onClick={() => void handleBrowseFolder('launcher')}
                     title="Listar executáveis da pasta do launcher"
                     className="inline-flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[#283141] bg-[#151B25] px-3 text-xs font-medium text-[#E2E8F0] transition-colors hover:border-[#10B981]"
                   >
@@ -619,7 +665,7 @@ export function SimpleDashboard({
                   />
                   <button
                     type="button"
-                    onClick={() => gameFolderInputRef.current?.click()}
+                    onClick={() => void handleBrowseFolder('game')}
                     title="Listar executáveis da pasta do jogo"
                     className="inline-flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[#283141] bg-[#151B25] px-3 text-xs font-medium text-[#E2E8F0] transition-colors hover:border-[#10B981]"
                   >
@@ -706,7 +752,7 @@ export function SimpleDashboard({
                   />
                   <button
                     type="button"
-                    onClick={() => launcherFolderInputRef.current?.click()}
+                    onClick={() => void handleBrowseFolder('launcher')}
                     className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#283141] bg-[#151B25] px-3 text-xs font-medium text-[#E2E8F0] transition-colors hover:border-[#475569]"
                   >
                     <FolderOpen
@@ -740,7 +786,7 @@ export function SimpleDashboard({
                   />
                   <button
                     type="button"
-                    onClick={() => gameFolderInputRef.current?.click()}
+                    onClick={() => void handleBrowseFolder('game')}
                     className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#283141] bg-[#151B25] px-3 text-xs font-medium text-[#E2E8F0] transition-colors hover:border-[#475569]"
                   >
                     <FolderOpen

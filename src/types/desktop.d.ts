@@ -13,9 +13,16 @@ export interface DesktopScanResult {
   processes: DesktopProcessRaw[];
 }
 
+export interface DesktopPickFolderResult {
+  canceled: boolean;
+  folderPath: string;
+  exes: string[];
+}
+
 export interface ModoJogoDesktopBridge {
   isDesktop: boolean;
   scanProcesses: () => Promise<DesktopScanResult>;
+  pickFolder?: () => Promise<DesktopPickFolderResult>;
 }
 
 declare global {

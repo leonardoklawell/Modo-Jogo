@@ -1,5 +1,6 @@
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain } = require('electron');
 const { execFile } = require('child_process');
+const fs = require('fs');
 const path = require('path');
 
 const PROCESS_SCAN_PS = `
@@ -99,6 +100,52 @@ function createWindow() {
 
   win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
 }
+
+function scanDirForExes(rootDir, maxDepth = 3, maxCount = 40) {
+  const results = [];
+  const seen = new Set();
+  const skipPattern = /^(unins|crash|vc_redist|dxsetup)/i;
+
+  function walk(currentDir, depth) {
+    if (results.length >= maxCount || depth > maxDepth) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (results.length >= maxCount) return;
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isFile() && /\.exe$/i.test(entry.name)) {
+        if (skipPattern.test(entry.name)) continue;
+        const lower = entry.name.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          results.push(entry.name);
+        }
+      } else if (entry.isDirectory() && depth < maxDepth) {
+        walk(fullPath, depth + 1);
+      }
+    }
+  }
+
+  walk(rootDir, 0);
+  return results;
+}
+
+ipcMain.handle('pick-folder', async (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const res = await dialog.showOpenDialog(win ?? undefined, {
+    properties: ['openDirectory'],
+  });
+  if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+    return { canceled: true, folderPath: '', exes: [] };
+  }
+  const folderPath = res.filePaths[0];
+  const exes = scanDirForExes(folderPath);
+  return { canceled: false, folderPath, exes };
+});
 
 ipcMain.handle('scan-processes', async () => {
   if (process.platform !== 'win32') {
