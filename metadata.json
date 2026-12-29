@@ -1,0 +1,6 @@
+{
+  "name": "Modo Jogo RTX — Gerador de Script Windows",
+  "description": "Gere scripts seguros e 100% reversíveis em PowerShell e Batch para liberar RAM, VRAM da placa gráfica e CPU no Windows antes de testar jogos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
