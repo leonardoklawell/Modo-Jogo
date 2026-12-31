@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { AppsVramPanel } from './components/AppsVramPanel';
 import { Header } from './components/Header';
@@ -10,6 +10,7 @@ import {
   CPU_SERVICE_NAMES,
   CpuConfig,
   GameModeConfig,
+  GpuTarget,
   PillarId,
   RAM_SERVICE_NAMES,
   RamConfig,
@@ -17,6 +18,12 @@ import {
   getDefaultConfig,
   gpuTargetLabel,
 } from './data/optimizationData';
+import type { DesktopServiceUsage, DesktopSystemTotals } from './types/desktop';
+import {
+  DiagnosticPayload,
+  ParsedProcess,
+  normalizeDesktopProcesses,
+} from './utils/processParser';
 import {
   downloadTextFile,
   generatePowerShellScript,
@@ -67,6 +74,10 @@ function mergeWithDefaults(parsed: Partial<GameModeConfig>): GameModeConfig {
     },
     ram: { ...defaults.ram, ...(parsed.ram ?? {}) },
     cpu: { ...defaults.cpu, ...(parsed.cpu ?? {}) },
+    customGpuPrefs:
+      parsed.customGpuPrefs && typeof parsed.customGpuPrefs === 'object'
+        ? parsed.customGpuPrefs
+        : {},
   };
 }
 
@@ -128,6 +139,13 @@ export default function App() {
   const [downloadMessage, setDownloadMessage] = useState('');
   const [launcherExes, setLauncherExes] = useState<string[]>([]);
   const [gameExes, setGameExes] = useState<string[]>([]);
+  const [liveProcesses, setLiveProcesses] = useState<ParsedProcess[]>([]);
+  const [liveSystemTotals, setLiveSystemTotals] = useState<
+    DesktopSystemTotals | undefined
+  >(undefined);
+  const [liveServices, setLiveServices] = useState<DesktopServiceUsage[]>([]);
+  const [liveScanning, setLiveScanning] = useState(false);
+  const [liveFeedback, setLiveFeedback] = useState('');
 
   useEffect(() => {
     try {
@@ -136,6 +154,61 @@ export default function App() {
       // Ignore quota errors
     }
   }, [config]);
+
+  const handleScanLive = useCallback(async (openPanelIfBrowser = true) => {
+    if (!window.modoJogoDesktop?.scanProcesses) {
+      if (openPanelIfBrowser) {
+        setAdvancedOpen(true);
+        setAdvancedTab('pc');
+        setTimeout(() => {
+          document
+            .getElementById('avancado')
+            ?.scrollIntoView({ behavior: 'smooth' });
+        }, 60);
+      }
+      setLiveFeedback(
+        'A medição direta em 1 clique roda no Modo-Jogo-RTX.exe. No navegador, copie o comando manual abaixo e cole o resultado.'
+      );
+      return false;
+    }
+
+    setLiveScanning(true);
+    setLiveFeedback('Lendo consumo real (VRAM, RAM, CPU, Disco e Serviços)...');
+    try {
+      const result = await window.modoJogoDesktop.scanProcesses();
+      if (!result.ok) {
+        setLiveFeedback(
+          result.error || 'Não foi possível medir o consumo agora.'
+        );
+        return false;
+      }
+      const list = normalizeDesktopProcesses(result.processes);
+      setLiveProcesses(list);
+      setLiveSystemTotals(result.systemTotals);
+      setLiveServices(Array.isArray(result.services) ? result.services : []);
+      setLiveFeedback(
+        `${list.length} processo(s) medido(s) em tempo real. Valores irreais do contador WDDM são ocultados automaticamente.`
+      );
+      return true;
+    } catch {
+      setLiveFeedback('Erro ao comunicar com o leitor do Windows.');
+      return false;
+    } finally {
+      setLiveScanning(false);
+    }
+  }, []);
+
+  const handleApplyDiagnostic = useCallback((payload: DiagnosticPayload) => {
+    setLiveProcesses(payload.processes);
+    if (payload.systemTotals) setLiveSystemTotals(payload.systemTotals);
+    if (payload.services) setLiveServices(payload.services);
+  }, []);
+
+  useEffect(() => {
+    if (window.modoJogoDesktop?.scanProcesses) {
+      void handleScanLive(false);
+    }
+  }, [handleScanLive]);
 
   const singleBatCode = useMemo(() => generateSingleFileBat(config), [config]);
   const vramMonitorBatCode = useMemo(() => generateVramMonitorBat(), []);
@@ -329,6 +402,27 @@ export default function App() {
     });
   };
 
+  const handleSetCustomGpuPref = (rawNames: string | string[], target: GpuTarget) => {
+    const names = (Array.isArray(rawNames) ? rawNames : [rawNames])
+      .map((n) => sanitizeProcessName(n))
+      .filter(Boolean);
+    if (names.length === 0) return;
+    setConfig((prev) => {
+      const next: Record<string, GpuTarget> = { ...(prev.customGpuPrefs ?? {}) };
+      for (const name of names) {
+        for (const existingKey of Object.keys(next)) {
+          if (existingKey.toLowerCase() === name.toLowerCase()) {
+            delete next[existingKey];
+          }
+        }
+        if (target !== 'auto') {
+          next[name] = target;
+        }
+      }
+      return { ...prev, customGpuPrefs: next };
+    });
+  };
+
   const handleOpenAdvanced = () => {
     setAdvancedOpen(true);
     setTimeout(() => {
@@ -367,6 +461,12 @@ export default function App() {
           onLauncherExesFound={setLauncherExes}
           onGameExesFound={setGameExes}
           downloadMessage={downloadMessage}
+          liveProcesses={liveProcesses}
+          liveSystemTotals={liveSystemTotals}
+          liveServices={liveServices}
+          liveScanning={liveScanning}
+          onScanLive={() => void handleScanLive(true)}
+          onSetCustomGpuPref={handleSetCustomGpuPref}
         />
 
         {/* Collapsible Extra Options */}
@@ -454,8 +554,16 @@ export default function App() {
                 {advancedTab === 'pc' && (
                   <ProcessAnalyzerPanel
                     config={config}
+                    parsed={liveProcesses}
+                    systemTotals={liveSystemTotals}
+                    scanning={liveScanning}
+                    parseFeedback={liveFeedback}
+                    onSetFeedback={setLiveFeedback}
+                    onScanLive={() => handleScanLive(false)}
+                    onApplyDiagnostic={handleApplyDiagnostic}
                     onAddCustomProcess={handleAddCustomProcess}
                     onRemoveCustomProcess={handleRemoveCustomProcess}
+                    onSetCustomGpuPref={handleSetCustomGpuPref}
                   />
                 )}
 

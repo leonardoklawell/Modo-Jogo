@@ -6,26 +6,33 @@ import {
   Cpu,
   Download,
   FolderOpen,
+  Loader2,
   MemoryStick,
   Monitor,
+  RefreshCw,
   RotateCcw,
   SlidersHorizontal,
 } from 'lucide-react';
 import {
+  BACKGROUND_APPS,
   CPU_SERVICE_NAMES,
   CpuConfig,
   GameModeConfig,
   GpuTarget,
   PillarId,
   RAM_SERVICE_NAMES,
+  RAM_SUSPEND_APP_IDS,
   RamConfig,
+  VRAM_CLOSE_APP_IDS,
   VramConfig,
+  buildGpuDropdownOptions,
   getActivePillarLabels,
   getCpuActiveCount,
-  getPillarEstimates,
   getRamActiveCount,
   getVramActiveCount,
 } from '../data/optimizationData';
+import type { DesktopServiceUsage, DesktopSystemTotals } from '../types/desktop';
+import type { ParsedProcess } from '../utils/processParser';
 
 interface SimpleDashboardProps {
   config: GameModeConfig;
@@ -48,6 +55,12 @@ interface SimpleDashboardProps {
   onLauncherExesFound: (exes: string[]) => void;
   onGameExesFound: (exes: string[]) => void;
   downloadMessage: string;
+  liveProcesses: ParsedProcess[];
+  liveSystemTotals?: DesktopSystemTotals;
+  liveServices: DesktopServiceUsage[];
+  liveScanning: boolean;
+  onScanLive: () => void;
+  onSetCustomGpuPref: (rawNames: string | string[], target: GpuTarget) => void;
 }
 
 interface PillarItemRowProps {
@@ -55,6 +68,7 @@ interface PillarItemRowProps {
   disabled?: boolean;
   title: string;
   description: string;
+  usageText?: string;
   onToggle: () => void;
   children?: React.ReactNode;
 }
@@ -64,6 +78,7 @@ function PillarItemRow({
   disabled = false,
   title,
   description,
+  usageText,
   onToggle,
   children,
 }: PillarItemRowProps) {
@@ -85,7 +100,14 @@ function PillarItemRow({
           className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer rounded accent-[#10B981]"
         />
         <div className="min-w-0 flex-1 space-y-0.5">
-          <div className="text-sm font-medium text-[#F1F5F9]">{title}</div>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+            <div className="text-sm font-medium text-[#F1F5F9]">{title}</div>
+            {usageText && (
+              <span className="font-mono text-[11px] text-[#34D399] tabular-nums shrink-0">
+                {usageText}
+              </span>
+            )}
+          </div>
           <p className="text-xs leading-relaxed text-[#94A3B8]">{description}</p>
         </div>
       </label>
@@ -115,11 +137,18 @@ export function SimpleDashboard({
   onLauncherExesFound,
   onGameExesFound,
   downloadMessage,
+  liveProcesses,
+  liveSystemTotals,
+  liveServices,
+  liveScanning,
+  onScanLive,
+  onSetCustomGpuPref,
 }: SimpleDashboardProps) {
   const launcherFolderInputRef = useRef<HTMLInputElement>(null);
   const gameFolderInputRef = useRef<HTMLInputElement>(null);
   const [launcherNotice, setLauncherNotice] = useState('');
   const [gameNotice, setGameNotice] = useState('');
+  const [showPerAppGpu, setShowPerAppGpu] = useState(false);
   const [openPillars, setOpenPillars] = useState<Record<PillarId, boolean>>({
     vram: false,
     ram: false,
@@ -228,7 +257,99 @@ export function SimpleDashboard({
     setOpenPillars((prev) => ({ ...prev, [pillar]: !prev[pillar] }));
   };
 
-  const { vramMin, vramMax, ramMin, ramMax } = getPillarEstimates(config);
+  const hasLiveData = liveProcesses.length > 0 || Boolean(liveSystemTotals);
+  const procByLower = new Map<string, ParsedProcess>();
+  for (const p of liveProcesses) {
+    procByLower.set(p.name.toLowerCase(), p);
+  }
+  const svcByLower = new Map<string, DesktopServiceUsage>();
+  for (const s of liveServices) {
+    svcByLower.set(s.name.toLowerCase(), s);
+  }
+
+  const sumProcNames = (names: string[]) => {
+    let vram = 0;
+    let ram = 0;
+    let cpu = 0;
+    let disk = 0;
+    let matched = 0;
+    const seen = new Set<string>();
+    for (const raw of names) {
+      const leaf = raw
+        .trim()
+        .split(/[\\/]/)
+        .pop()
+        ?.replace(/\.exe$/i, '')
+        .toLowerCase() ?? '';
+      if (!leaf || seen.has(leaf)) continue;
+      seen.add(leaf);
+      const p = procByLower.get(leaf);
+      if (p) {
+        matched += 1;
+        vram += p.vramMb;
+        ram += p.ramMb;
+        cpu += p.cpuPct;
+        disk += p.diskMbSec;
+      }
+    }
+    return { vram, ram, cpu, disk, matched };
+  };
+
+  const formatSum = (
+    stats: { vram: number; ram: number; cpu: number; disk: number; matched: number },
+    emptyText: string,
+    includeVram = true
+  ) => {
+    if (!hasLiveData) return undefined;
+    if (stats.matched === 0) return emptyText;
+    const parts: string[] = [];
+    if (includeVram && stats.vram > 0) parts.push(`VRAM ${Math.round(stats.vram)} MB`);
+    if (stats.ram > 0) parts.push(`RAM ${Math.round(stats.ram)} MB`);
+    if (stats.cpu >= 0.1) parts.push(`CPU ${stats.cpu.toFixed(1)}%`);
+    if (stats.disk >= 0.01) parts.push(`Disco ${stats.disk.toFixed(2)} MB/s`);
+    return parts.length > 0 ? parts.join(' · ') : '0 MB';
+  };
+
+  const sumServices = (names: string[]) => {
+    let ram = 0;
+    let cpu = 0;
+    let disk = 0;
+    let running = 0;
+    for (const n of names) {
+      const s = svcByLower.get(n.toLowerCase());
+      if (s && s.running) {
+        running += 1;
+        ram += s.ramMb;
+        cpu += s.cpuPct;
+        disk += s.diskMbSec;
+      }
+    }
+    return { ram, cpu, disk, running };
+  };
+
+  const formatSvcSum = (names: string[]) => {
+    if (!hasLiveData) return undefined;
+    if (liveServices.length === 0) return 'Sem leitura de serviços';
+    const st = sumServices(names);
+    if (st.running === 0) return '0 serviço ativo agora';
+    const parts = [`${st.running} ativo(s)`];
+    if (st.ram > 0) parts.push(`RAM ${Math.round(st.ram)} MB`);
+    if (st.cpu >= 0.1) parts.push(`CPU ${st.cpu.toFixed(1)}%`);
+    if (st.disk >= 0.01) parts.push(`Disco ${st.disk.toFixed(2)} MB/s`);
+    return parts.join(' · ');
+  };
+
+  const targetProcList = [config.launcherExe, config.gameExe].filter((v) => v.trim().length > 0);
+  const targetStats = sumProcNames(targetProcList);
+  const vramCloseNames = BACKGROUND_APPS.filter((a) => VRAM_CLOSE_APP_IDS.includes(a.id)).flatMap((a) => a.processes);
+  const vramCloseStats = sumProcNames(vramCloseNames);
+  const routeNames = BACKGROUND_APPS.filter((a) => a.canRouteToIntel).flatMap((a) => a.processes);
+  const routeStats = sumProcNames(routeNames);
+  const dvrStats = sumProcNames(['GameBar', 'GameBarPresenceWriter', 'GameBarFTServer']);
+  const explorerStats = sumProcNames(['explorer']);
+  const ramSuspendNames = BACKGROUND_APPS.filter((a) => RAM_SUSPEND_APP_IDS.includes(a.id)).flatMap((a) => a.processes);
+  const ramSuspendStats = sumProcNames(ramSuspendNames);
+
   const activeLabels = getActivePillarLabels(config);
   const allEnabled = config.enableVram && config.enableRam && config.enableCpu;
   const noneEnabled = activeLabels.length === 0;
@@ -237,12 +358,58 @@ export function SimpleDashboard({
   const ramActiveCount = getRamActiveCount(config.ram);
   const cpuActiveCount = getCpuActiveCount(config.cpu);
 
+  const vramHeaderLive =
+    liveSystemTotals && liveSystemTotals.gpuVramUsedMb !== null && liveSystemTotals.gpuVramTotalMb !== null
+      ? `VRAM real: ${liveSystemTotals.gpuVramUsedMb} / ${liveSystemTotals.gpuVramTotalMb} MB`
+      : undefined;
+  const ramHeaderLive = liveSystemTotals
+    ? `RAM: ${liveSystemTotals.ramUsedGb.toFixed(1)} / ${liveSystemTotals.ramTotalGb.toFixed(1)} GB`
+    : undefined;
+  const cpuHeaderLive = liveSystemTotals
+    ? `CPU: ${liveSystemTotals.cpuPct.toFixed(1)}%`
+    : undefined;
+
+  const detectedGpus = liveSystemTotals?.gpus ?? [];
+  const gpuOptions = buildGpuDropdownOptions(detectedGpus);
+  const customGpuPrefs = config.customGpuPrefs ?? {};
+  const getCustomGpuPref = (names: string[]): GpuTarget => {
+    for (const n of names) {
+      const targetKey = n.trim().replace(/\.exe$/i, '').toLowerCase();
+      for (const [k, v] of Object.entries(customGpuPrefs)) {
+        if (k.trim().replace(/\.exe$/i, '').toLowerCase() === targetKey) {
+          return v;
+        }
+      }
+    }
+    return 'auto';
+  };
+  const routableGpuGroups: Array<{
+    id: string;
+    label: string;
+    processes: string[];
+  }> = [
+    ...BACKGROUND_APPS.filter((a) => a.canRouteToIntel).map((a) => ({
+      id: a.id,
+      label: a.label,
+      processes: a.processes,
+    })),
+    {
+      id: 'explorer_shell',
+      label: 'Explorer.exe (barra de tarefas)',
+      processes: ['explorer'],
+    },
+  ];
+  const customGpuOverrideCount = routableGpuGroups.filter(
+    (g) => getCustomGpuPref(g.processes) !== 'auto'
+  ).length;
+
   const pillars: Array<{
     id: PillarId;
     title: string;
     subtitle: string;
     enabled: boolean;
     activeText: string;
+    liveSummary?: string;
     icon: React.ReactNode;
     items: React.ReactNode;
   }> = [
@@ -254,6 +421,7 @@ export function SimpleDashboard({
       activeText: config.enableVram
         ? `${vramActiveCount}/7 funções`
         : 'Desativado',
+      liveSummary: vramHeaderLive,
       icon: <Monitor className="h-5 w-5" aria-hidden="true" />,
       items: (
         <div className="space-y-2.5">
@@ -262,6 +430,13 @@ export function SimpleDashboard({
             disabled={!config.enableVram}
             title="Definir GPU do launcher e do jogo"
             description="Escolha exatamente qual placa de vídeo o Windows deve forçar para o launcher/aplicativo e para o jogo."
+            usageText={
+              targetProcList.length === 0
+                ? hasLiveData
+                  ? 'Não definido'
+                  : undefined
+                : formatSum(targetStats, 'Não aberto agora')
+            }
             onToggle={() =>
               onUpdateVram({ forceRtx3060: !config.vram.forceRtx3060 })
             }
@@ -277,9 +452,11 @@ export function SimpleDashboard({
                     }
                     className="rounded-md border border-[#283141] bg-[#0C0F14] px-2.5 py-1.5 text-xs text-[#F1F5F9] focus:border-[#10B981] focus:outline-none"
                   >
-                    <option value="rtx3060">Placa dedicada (Alto desempenho)</option>
-                    <option value="intel">GPU integrada (Economia)</option>
-                    <option value="auto">Padrão do Windows</option>
+                    {gpuOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </label>
 
@@ -292,9 +469,11 @@ export function SimpleDashboard({
                     }
                     className="rounded-md border border-[#283141] bg-[#0C0F14] px-2.5 py-1.5 text-xs text-[#F1F5F9] focus:border-[#10B981] focus:outline-none"
                   >
-                    <option value="rtx3060">Placa dedicada (Alto desempenho)</option>
-                    <option value="intel">GPU integrada (Economia)</option>
-                    <option value="auto">Padrão do Windows</option>
+                    {gpuOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </label>
               </div>
@@ -305,25 +484,108 @@ export function SimpleDashboard({
             disabled={!config.enableVram}
             title="Definir GPU dos apps em segundo plano"
             description="Escolha qual placa os navegadores, Discord, Spotify, editores e demais apps de apoio devem usar (vale ao abrir/reabrir)."
+            usageText={
+              detectedGpus.length === 1
+                ? '1 GPU ativa agora'
+                : formatSum(routeStats, '0 app ativo agora')
+            }
             onToggle={() =>
               onUpdateVram({ routeAppsToIntel: !config.vram.routeAppsToIntel })
             }
           >
             {config.vram.routeAppsToIntel && (
-              <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1]">
-                <span>Apps de fundo:</span>
-                <select
-                  value={config.vram.bgAppsGpu}
-                  onChange={(e) =>
-                    onUpdateVram({ bgAppsGpu: e.target.value as GpuTarget })
-                  }
-                  className="rounded-md border border-[#283141] bg-[#0C0F14] px-2.5 py-1.5 text-xs text-[#F1F5F9] focus:border-[#10B981] focus:outline-none"
-                >
-                  <option value="intel">GPU integrada (Economia)</option>
-                  <option value="rtx3060">Placa dedicada (Alto desempenho)</option>
-                  <option value="auto">Padrão do Windows</option>
-                </select>
-              </label>
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1]">
+                    <span>Apps de fundo:</span>
+                    <select
+                      value={config.vram.bgAppsGpu}
+                      onChange={(e) =>
+                        onUpdateVram({ bgAppsGpu: e.target.value as GpuTarget })
+                      }
+                      className="rounded-md border border-[#283141] bg-[#0C0F14] px-2.5 py-1.5 text-xs text-[#F1F5F9] focus:border-[#10B981] focus:outline-none"
+                    >
+                      {gpuOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowPerAppGpu((v) => !v)}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-[#34D399] hover:text-[#6EE7B7] cursor-pointer"
+                  >
+                    <span>
+                      {showPerAppGpu
+                        ? 'Ocultar lista por app'
+                        : `Escolher GPU por app / processo${customGpuOverrideCount > 0 ? ` (${customGpuOverrideCount})` : ''}`}
+                    </span>
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 transition-transform ${showPerAppGpu ? 'rotate-180' : ''}`}
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+
+                {detectedGpus.length > 0 ? (
+                  <p className="text-[11px] leading-relaxed text-[#94A3B8]">
+                    Placas detectadas:{' '}
+                    <span className="font-medium text-[#CBD5E1]">
+                      {detectedGpus.map((g) => g.name).join(' · ')}
+                    </span>
+                    {detectedGpus.length === 1 && (
+                      <span className="block text-[#F59E0B]">
+                        Você já pode deixar a GPU integrada pré-selecionada. Ao religar a placa on-board e clicar em &quot;Atualizar consumo&quot;, ela aparecerá aqui automaticamente.
+                      </span>
+                    )}
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-[#94A3B8]">
+                    Clique em &quot;Medir consumo&quot; para detectar automaticamente as placas de vídeo ativas no Windows.
+                  </p>
+                )}
+
+                {showPerAppGpu && (
+                  <div className="max-h-64 divide-y divide-[#1C2330] overflow-y-auto rounded-lg border border-[#1E2530] bg-[#0C0F14]">
+                    {routableGpuGroups.map((group) => {
+                      const currentPref = getCustomGpuPref(group.processes);
+                      return (
+                        <div
+                          key={group.id}
+                          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <span className="text-[#E2E8F0]">{group.label}</span>
+                            <span className="ml-2 font-mono text-[10px] text-[#64748B]">
+                              {group.processes.slice(0, 3).join(', ')}
+                              {group.processes.length > 3 ? ` +${group.processes.length - 3}` : ''}
+                            </span>
+                          </div>
+                          <select
+                            value={currentPref}
+                            onChange={(e) =>
+                              onSetCustomGpuPref(
+                                group.processes,
+                                e.target.value as GpuTarget
+                              )
+                            }
+                            className="rounded-md border border-[#283141] bg-[#12161E] px-2 py-1 text-[11px] text-[#F1F5F9] focus:border-[#10B981] focus:outline-none"
+                          >
+                            {gpuOptions.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.value === 'auto' ? 'Padrão do bloco' : opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             )}
           </PillarItemRow>
           <PillarItemRow
@@ -331,6 +593,7 @@ export function SimpleDashboard({
             disabled={!config.enableVram}
             title="Fechar navegadores, overlays e launchers extras"
             description="Chrome, Edge, Brave, Opera, Firefox, Discord, Spotify, Steam/Epic, Widgets e Game Bar. Todos os processos da NVIDIA ficam protegidos."
+            usageText={formatSum(vramCloseStats, '0 app ativo agora')}
             onToggle={() =>
               onUpdateVram({ closeVramApps: !config.vram.closeVramApps })
             }
@@ -340,6 +603,13 @@ export function SimpleDashboard({
             disabled={!config.enableVram}
             title="Reduzir transparências e captura DVR"
             description="Desliga efeitos visuais e gravação em segundo plano da Game Bar para aliviar o DWM."
+            usageText={
+              hasLiveData
+                ? dvrStats.matched > 0
+                  ? formatSum(dvrStats, '0 MB')
+                  : 'Ajuste do Windows'
+                : undefined
+            }
             onToggle={() =>
               onUpdateVram({
                 disableVisualEffects: !config.vram.disableVisualEffects,
@@ -350,7 +620,8 @@ export function SimpleDashboard({
             checked={config.vram.pauseExplorer}
             disabled={!config.enableVram}
             title="Pausar Explorer.exe (barra de tarefas)"
-            description="Libera VRAM e RAM da área de trabalho durante o jogo (use Alt+Tab; volta ao sair)."
+            description="Encerra temporariamente o Explorer para liberar a VRAM e a RAM da área de trabalho durante o jogo (use Alt+Tab; volta ao sair)."
+            usageText={formatSum(explorerStats, 'Não aberto agora')}
             onToggle={() =>
               onUpdateVram({ pauseExplorer: !config.vram.pauseExplorer })
             }
@@ -360,6 +631,7 @@ export function SimpleDashboard({
             disabled={!config.enableVram}
             title="Desligar economia PCIe (ASPM) durante o jogo"
             description="Mantém a banda total entre placa de vídeo, RAM e armazenamento para reduzir engasgos de textura. Volta ao normal ao fechar."
+            usageText={hasLiveData ? 'Ajuste de energia' : undefined}
             onToggle={() =>
               onUpdateVram({ disablePcieAspm: !config.vram.disablePcieAspm })
             }
@@ -369,6 +641,7 @@ export function SimpleDashboard({
             disabled={!config.enableVram}
             title="Desativar MPO (Multi-Plane Overlay) — opcional"
             description="Ajuda contra micro-travamentos no Windows 10/11 (efeito completo após reiniciar). Restaurado ao fechar o script."
+            usageText={hasLiveData ? 'Ajuste do driver' : undefined}
             onToggle={() =>
               onUpdateVram({ disableMpo: !config.vram.disableMpo })
             }
@@ -382,6 +655,7 @@ export function SimpleDashboard({
       subtitle: 'Cache ocioso, Standby List e apps pesados em pausa',
       enabled: config.enableRam,
       activeText: config.enableRam ? `${ramActiveCount}/4 funções` : 'Desativado',
+      liveSummary: ramHeaderLive,
       icon: <MemoryStick className="h-5 w-5" aria-hidden="true" />,
       items: (
         <div className="space-y-2.5">
@@ -390,6 +664,11 @@ export function SimpleDashboard({
             disabled={!config.enableRam}
             title="Limpar RAM ociosa antes de abrir o aplicativo"
             description="Enxuga memória em espera de processos secundários sem tocar no Windows nem nos drivers NVIDIA."
+            usageText={
+              liveSystemTotals
+                ? `Em uso: ${liveSystemTotals.ramUsedGb.toFixed(1)} GB`
+                : undefined
+            }
             onToggle={() =>
               onUpdateRam({ trimWorkingSet: !config.ram.trimWorkingSet })
             }
@@ -399,6 +678,11 @@ export function SimpleDashboard({
             disabled={!config.enableRam}
             title="Purgar cache Standby da RAM (anti-travamento)"
             description="Usa a API nativa do Windows (mesma do RAMMap/ISLC) para liberar páginas acumuladas no streaming do mapa, sem apps externos. Também roda com a tecla [R]."
+            usageText={
+              liveSystemTotals
+                ? `Livre: ${liveSystemTotals.ramFreeGb.toFixed(1)} GB`
+                : undefined
+            }
             onToggle={() =>
               onUpdateRam({ purgeStandbyList: !config.ram.purgeStandbyList })
             }
@@ -424,6 +708,7 @@ export function SimpleDashboard({
             disabled={!config.enableRam}
             title="Pausar apps pesados sem perder dados"
             description="Suspende OneDrive, Google Drive, Dropbox, VS Code, Obsidian, Notion, Teams, Slack e WhatsApp. Eles voltam exatamente de onde pararam."
+            usageText={formatSum(ramSuspendStats, '0 app ativo agora', false)}
             onToggle={() =>
               onUpdateRam({ suspendHeavyApps: !config.ram.suspendHeavyApps })
             }
@@ -433,6 +718,7 @@ export function SimpleDashboard({
             disabled={!config.enableRam}
             title="Pausar serviços que ocupam RAM e disco"
             description={`Pausa ${config.ram.services.length} serviço(s) como SysMain, Windows Search, Mapas, Spooler e Notificações (padrão: ${RAM_SERVICE_NAMES.length}).`}
+            usageText={formatSvcSum(config.ram.services)}
             onToggle={() =>
               onUpdateRam({
                 pauseMemoryServices: !config.ram.pauseMemoryServices,
@@ -448,6 +734,7 @@ export function SimpleDashboard({
       subtitle: 'Energia, prioridade do jogo e serviços em fundo',
       enabled: config.enableCpu,
       activeText: config.enableCpu ? `${cpuActiveCount}/3 funções` : 'Desativado',
+      liveSummary: cpuHeaderLive,
       icon: <Cpu className="h-5 w-5" aria-hidden="true" />,
       items: (
         <div className="space-y-2.5">
@@ -456,6 +743,11 @@ export function SimpleDashboard({
             disabled={!config.enableCpu}
             title="Ativar plano de energia de alto desempenho"
             description="Cria um plano temporário para evitar queda de clock durante o teste e restaura o plano original ao sair."
+            usageText={
+              liveSystemTotals
+                ? `CPU total: ${liveSystemTotals.cpuPct.toFixed(1)}%`
+                : undefined
+            }
             onToggle={() =>
               onUpdateCpu({ highPowerPlan: !config.cpu.highPowerPlan })
             }
@@ -502,6 +794,13 @@ export function SimpleDashboard({
             disabled={!config.enableCpu}
             title="Dar prioridade ao launcher e ao jogo"
             description="Mantém o agendador do Windows priorizando os processos do launcher e do jogo (sem usar Realtime)."
+            usageText={
+              targetProcList.length === 0
+                ? hasLiveData
+                  ? 'Não definido'
+                  : undefined
+                : formatSum(targetStats, 'Não aberto agora', false)
+            }
             onToggle={() =>
               onUpdateCpu({ prioritizeGame: !config.cpu.prioritizeGame })
             }
@@ -531,6 +830,7 @@ export function SimpleDashboard({
             disabled={!config.enableCpu}
             title="Pausar serviços que puxam CPU e rede em fundo"
             description={`Pausa ${config.cpu.services.length} serviço(s) como Telemetria, Windows Update, Otimização de Entrega, BITS e Xbox Live (padrão: ${CPU_SERVICE_NAMES.length}).`}
+            usageText={formatSvcSum(config.cpu.services)}
             onToggle={() =>
               onUpdateCpu({ pauseCpuServices: !config.cpu.pauseCpuServices })
             }
@@ -876,18 +1176,22 @@ export function SimpleDashboard({
                 ·
               </span>
               <span>
-                VRAM estimada:{' '}
+                VRAM real:{' '}
                 <strong className="font-mono font-semibold text-[#F1F5F9] tabular-nums">
-                  {vramMin}–{vramMax} MB
+                  {liveSystemTotals && liveSystemTotals.gpuVramUsedMb !== null && liveSystemTotals.gpuVramTotalMb !== null
+                    ? `${liveSystemTotals.gpuVramUsedMb} / ${liveSystemTotals.gpuVramTotalMb} MB`
+                    : '—'}
                 </strong>
               </span>
               <span aria-hidden="true" className="text-[#334155]">
                 ·
               </span>
               <span>
-                RAM estimada:{' '}
+                RAM em uso:{' '}
                 <strong className="font-mono font-semibold text-[#F1F5F9] tabular-nums">
-                  {(ramMin / 1024).toFixed(1)}–{(ramMax / 1024).toFixed(1)} GB
+                  {liveSystemTotals
+                    ? `${liveSystemTotals.ramUsedGb.toFixed(1)} / ${liveSystemTotals.ramTotalGb.toFixed(1)} GB`
+                    : '—'}
                 </strong>
               </span>
             </div>
@@ -929,6 +1233,19 @@ export function SimpleDashboard({
           </div>
 
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={onScanLive}
+              disabled={liveScanning}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#34D399] transition-colors hover:text-[#6EE7B7] disabled:opacity-60 cursor-pointer"
+            >
+              {liveScanning ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {liveScanning ? 'Medindo...' : hasLiveData ? 'Atualizar consumo' : 'Medir consumo'}
+            </button>
             <button
               type="button"
               onClick={onSaveAsDefault}
@@ -1018,6 +1335,11 @@ export function SimpleDashboard({
                           >
                             {pillar.activeText}
                           </span>
+                          {pillar.liveSummary && (
+                            <span className="font-mono text-xs text-[#CBD5E1] tabular-nums">
+                              {pillar.liveSummary}
+                            </span>
+                          )}
                         </div>
                         <p className="truncate text-xs text-[#94A3B8]">
                           {pillar.subtitle}

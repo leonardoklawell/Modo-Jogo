@@ -8,6 +8,7 @@ import {
   getActiveServicesList,
   gpuTargetLabel,
   gpuTargetToPref,
+  isGpuRoutableProcess,
   isProtectedBluetoothName,
 } from '../data/optimizationData';
 
@@ -89,10 +90,26 @@ export function getResolvedLists(config: GameModeConfig) {
     extractExeBase(config.gameExe),
   ]);
 
+  const customGpuRoutes: Array<{ name: string; pref: 1 | 2 }> = [];
+  const customGpuLower = new Set<string>();
+  const rawGpuPrefs = config.customGpuPrefs ?? {};
+  for (const [procName, target] of Object.entries(rawGpuPrefs)) {
+    const clean = sanitizeProcessName(procName);
+    const pref = gpuTargetToPref(target);
+    if (!clean || pref === 0 || !isGpuRoutableProcess(clean)) continue;
+    const key = clean.toLowerCase();
+    if (customGpuLower.has(key)) continue;
+    customGpuLower.add(key);
+    customGpuRoutes.push({ name: clean, pref });
+  }
+
   return {
     closeProcs: filterSafe([...closeProcs, ...config.customCloseProcesses]),
     suspendProcs: filterSafe([...suspendProcs, ...config.customSuspendProcesses]),
-    intelRouteProcs: filterSafe(intelRouteProcs),
+    intelRouteProcs: uniqueCaseInsensitive(intelRouteProcs).filter(
+      (p) => isGpuRoutableProcess(p) && !customGpuLower.has(p.toLowerCase())
+    ),
+    customGpuRoutes,
     servicesToPause: getActiveServicesList(config),
     targetExes,
     targetProcNames,
@@ -113,6 +130,7 @@ export function generatePowerShellScript(config: GameModeConfig): string {
     closeProcs,
     suspendProcs,
     intelRouteProcs,
+    customGpuRoutes,
     servicesToPause,
     targetExes,
     targetProcNames,
@@ -226,6 +244,13 @@ export function generatePowerShellScript(config: GameModeConfig): string {
     `$AppsToClose           = ${formatPsArray(closeProcs)}`,
     `$AppsToSuspend         = ${formatPsArray(suspendProcs)}`,
     `$AppsToRouteIntel      = ${formatPsArray(intelRouteProcs)}`,
+    `$CustomGpuRoutes       = ${
+      customGpuRoutes.length === 0
+        ? '@()'
+        : `@(\r\n${customGpuRoutes
+            .map((r) => `    @{ Name = '${escapePsSingle(r.name)}'; Pref = ${r.pref} }`)
+            .join(',\r\n')}\r\n)`
+    }`,
     ``,
     `# Lista de proteção absoluta — jamais fechados, suspensos ou limpos`,
     `$ProtectedProcs = @(`,
@@ -876,7 +901,7 @@ export function generatePowerShellScript(config: GameModeConfig): string {
     `    if ($EnableVram) {`,
     `        Write-Host ''`,
     `        Write-Host ("[PASSO 4/10] [VRAM] GPU Launcher: {0} | GPU Jogo: {1} | Apps fundo: {2}" -f $LauncherGpuLabel, $GameGpuLabel, $BgAppsGpuLabel) -ForegroundColor Cyan`,
-    `        if ($RouteKeptAppsToIntel -and $AppsToRouteIntel.Count -gt 0) {`,
+    `        if ($RouteKeptAppsToIntel -and $BgAppsGpuPref -gt 0 -and $AppsToRouteIntel.Count -gt 0) {`,
     `            $routedPaths = @{}`,
     `            foreach ($name in $AppsToRouteIntel) {`,
     `                Get-Process -Name $name -ErrorAction SilentlyContinue | ForEach-Object {`,
@@ -889,6 +914,27 @@ export function generatePowerShellScript(config: GameModeConfig): string {
     `                }`,
     `            }`,
     `            Write-Host ("      $($routedPaths.Count) app(s) de fundo configurado(s) para {0}." -f $BgAppsGpuLabel) -ForegroundColor Gray`,
+    `        }`,
+    `        if ($CustomGpuRoutes.Count -gt 0) {`,
+    `            $customRoutedPaths = @{}`,
+    `            foreach ($route in $CustomGpuRoutes) {`,
+    `                $rName = [string]$route.Name`,
+    `                $rPref = [int]$route.Pref`,
+    `                if (-not $rName -or ($rPref -ne 1 -and $rPref -ne 2)) { continue }`,
+    `                if ($rName -match '^(bth|bluetooth|btag|rfcomm|nv|nvidia|geforce)') { continue }`,
+    `                if ($targetLower -contains $rName.ToLower()) { continue }`,
+    `                Get-Process -Name $rName -ErrorAction SilentlyContinue | ForEach-Object {`,
+    `                    try {`,
+    `                        if ($_.Path -and -not $customRoutedPaths.ContainsKey($_.Path)) {`,
+    `                            $customRoutedPaths[$_.Path] = $true`,
+    `                            Set-GpuPreference $_.Path $rPref`,
+    `                        }`,
+    `                    } catch {}`,
+    `                }`,
+    `            }`,
+    `            if ($customRoutedPaths.Count -gt 0) {`,
+    `                Write-Host ("      $($customRoutedPaths.Count) processo(s) com GPU individual aplicada (restaurada ao sair).") -ForegroundColor Gray`,
+    `            }`,
     `        }`,
     `        if ($DisableTransparency) {`,
     `            $pPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize'`,
@@ -1787,7 +1833,7 @@ export function generateVramMonitorBat(): string {
 }
 
 export function generateDiagnosticCommand(): string {
-  return `$c=[Math]::Max(1,[Environment]::ProcessorCount);$v=@{};Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -EA 0|%{if($_.Name -match 'pid_(\\d+)_'){$id=[int]$Matches[1];$v[$id]=($v[$id]+[double]$_.DedicatedUsage)}};$p=@{};Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -EA 0|%{if($_.IDProcess -gt 0){$p[[int]$_.IDProcess]=@{c=[double]$_.PercentProcessorTime/$c;d=[double]$_.IODataBytesPersec/1MB}}};$g=@{};Get-Process -EA 0|%{if($_.Id -gt 0){$k=$_.ProcessName.ToLower();if(-not $g[$k]){$g[$k]=@{name=$_.ProcessName;ramMb=0.0;vramMb=0.0;cpuPct=0.0;diskMbSec=0.0;count=0}};$g[$k].ramMb+=$_.WorkingSet64/1MB;$g[$k].vramMb+=($v[$_.Id]/1MB);if($p[$_.Id]){$g[$k].cpuPct+=$p[$_.Id].c;$g[$k].diskMbSec+=$p[$_.Id].d};$g[$k].count++}};$g.Values|%{$_}|Sort-Object {$_.ramMb+$_.vramMb*2+$_.cpuPct*35+$_.diskMbSec*80} -Desc|Select-Object -First 40 @{N='name';E={$_.name}},@{N='ramMb';E={[Math]::Round($_.ramMb,1)}},@{N='vramMb';E={[Math]::Round($_.vramMb,1)}},@{N='cpuPct';E={[Math]::Min(100,[Math]::Round($_.cpuPct,1))}},@{N='diskMbSec';E={[Math]::Round($_.diskMbSec,2)}},@{N='count';E={$_.count}}|ConvertTo-Json -Compress|Set-Clipboard;Write-Host "Top 40 (VRAM/RAM/CPU/Disco) copiado! Cole no app." -ForegroundColor Green`;
+  return `$ErrorActionPreference='SilentlyContinue';$c=[Math]::Max(1,[Environment]::ProcessorCount);$gu=$null;$gt=$null;$gf=$null;$np=@{};$ns=if(Get-Command nvidia-smi.exe -EA 0){'nvidia-smi.exe'}elseif(Test-Path 'C:\\Windows\\System32\\nvidia-smi.exe'){'C:\\Windows\\System32\\nvidia-smi.exe'}else{$null};if($ns){$ml=& $ns --query-gpu=memory.used,memory.total,memory.free --format=csv,noheader,nounits 2>$null|Select-Object -First 1;if($ml){$pp=$ml.Split(',')|%{$_.Trim()};if($pp.Count -ge 3){$gu=[Math]::Round([double]$pp[0],0);$gt=[Math]::Round([double]$pp[1],0);$gf=[Math]::Round([double]$pp[2],0)}};& $ns --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>$null|%{if($_){$a=$_.Split(',')|%{$_.Trim()};$pi=0;$mm=0.0;if([int]::TryParse($a[0],[ref]$pi)-and[double]::TryParse($a[1],[System.Globalization.NumberStyles]::Any,[System.Globalization.CultureInfo]::InvariantCulture,[ref]$mm)){$np[$pi]=$mm}}}};$os=Get-CimInstance Win32_OperatingSystem -EA 0;$rt=[Math]::Round([double]$os.TotalVisibleMemorySize/1MB,2);$rf=[Math]::Round([double]$os.FreePhysicalMemory/1MB,2);$ru=[Math]::Round([Math]::Max(0,$rt-$rf),2);$gl=@(Get-CimInstance Win32_VideoController -EA 0|?{$_.Name}|%{$n=[string]$_.Name;$kd='other';$pr=0;if($n -match 'nvidia|geforce|rtx|gtx|quadro|radeon\\s+rx|radeon\\s+pro|arc\\s+[ab]\\d'){$kd='dedicated';$pr=2}elseif($n -match 'intel|uhd|iris|hd\\s+graphics|vega|radeon\\(tm\\)\\s+graphics'){$kd='integrated';$pr=1};[pscustomobject]@{name=$n;kind=$kd;driverVersion=[string]$_.DriverVersion;status=[string]$_.Status;gpuPref=$pr}});$gc=$gl.Count;$v=@{};Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -EA 0|%{if($_.Name -match 'pid_(\\d+)_'){$id=[int]$Matches[1];$v[$id]=($v[$id]+[double]$_.DedicatedUsage)}};$p=@{};$tc=0.0;Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -EA 0|%{if($_.IDProcess -gt 0){$cu=[double]$_.PercentProcessorTime/$c;$tc+=$cu;$p[[int]$_.IDProcess]=@{c=[Math]::Min(100,[Math]::Round($cu,1));d=[Math]::Round([double]$_.IODataBytesPersec/1MB,2)}}};$tc=[Math]::Min(100,[Math]::Round($tc,1));$pb=@{};$g=@{};Get-Process -EA 0|%{if($_.Id -gt 0){$pb[$_.Id]=$_;$k=$_.ProcessName.ToLower();$vu=$false;$vm=0.0;if($np.ContainsKey($_.Id)){$vm=$np[$_.Id]}elseif($v.ContainsKey($_.Id)){$raw=$v[$_.Id]/1MB;if($null -ne $gu -and $raw -gt ($gu+32)){$vu=$true}else{$vm=$raw}};if(-not $g[$k]){$g[$k]=@{name=$_.ProcessName;ramMb=0.0;vramMb=0.0;vramUnavailable=$false;cpuPct=0.0;diskMbSec=0.0;count=0}};$g[$k].ramMb+=$_.WorkingSet64/1MB;$g[$k].vramMb+=$vm;if($vu){$g[$k].vramUnavailable=$true};if($p[$_.Id]){$g[$k].cpuPct+=$p[$_.Id].c;$g[$k].diskMbSec+=$p[$_.Id].d};$g[$k].count++}};foreach($x in $g.Values){if($null -ne $gu -and $x.vramMb -gt ($gu+32)){$x.vramMb=0.0;$x.vramUnavailable=$true}};$top=@($g.Values|Sort-Object {$_.ramMb+$_.vramMb*2+$_.cpuPct*35+$_.diskMbSec*80} -Desc|Select-Object -First 60|%{[pscustomobject]@{name=$_.name;ramMb=[Math]::Round($_.ramMb,1);vramMb=[Math]::Round($_.vramMb,1);vramUnavailable=[bool]$_.vramUnavailable;cpuPct=[Math]::Min(100,[Math]::Round($_.cpuPct,1));diskMbSec=[Math]::Round($_.diskMbSec,2);count=[int]$_.count}});$sn=@('WSearch','SysMain','DiagTrack','DoSvc','wuauserv','BITS','Spooler','MapsBroker','Fax','WbioSrvc','WpnService','PhoneSvc','lfsvc','TabletInputService','XblAuthManager','XblGameSave','XboxNetApiSvc','wisvc','RetailDemo','CDPSvc','Themes');$sv=@(Get-CimInstance Win32_Service -EA 0|?{$sn -contains $_.Name}|%{$r=$_.State -eq 'Running';$sp=[int]$_.ProcessId;$sr=0.0;$sc=0.0;$sd=0.0;if($r -and $pb[$sp]){$sr=[Math]::Round($pb[$sp].WorkingSet64/1MB,1);if($p[$sp]){$sc=$p[$sp].c;$sd=$p[$sp].d}};[pscustomobject]@{name=$_.Name;running=$r;ramMb=$sr;cpuPct=$sc;diskMbSec=$sd}});[pscustomobject]@{processes=$top;systemTotals=[pscustomobject]@{gpuVramUsedMb=$gu;gpuVramTotalMb=$gt;gpuVramFreeMb=$gf;ramUsedGb=$ru;ramTotalGb=$rt;ramFreeGb=$rf;cpuPct=$tc;gpuCount=$gc;gpus=$gl};services=$sv}|ConvertTo-Json -Depth 5 -Compress|Set-Clipboard;Write-Host "Consumo real + GPUs detectadas copiado! Cole no app." -ForegroundColor Green`;
 }
 
 export function generateFolderScanCommand(folder: string): string {

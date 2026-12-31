@@ -85,6 +85,7 @@ export interface GameModeConfig {
   gracefulCloseSeconds: number;
   customCloseProcesses: string[];
   customSuspendProcesses: string[];
+  customGpuPrefs: Record<string, GpuTarget>;
   refreshIntervalSec: number;
   startMinimized: boolean;
   autoRestoreOnExit: boolean;
@@ -425,7 +426,7 @@ export const BACKGROUND_APPS: BackgroundAppOption[] = [
     ramImpactMb: [150, 450],
     defaultAction: 'close',
     note: 'Processos visuais da barra do Windows 11. O Windows recria quando necessário.',
-    canRouteToIntel: false,
+    canRouteToIntel: true,
   },
   {
     id: 'gamebar_overlay',
@@ -436,7 +437,7 @@ export const BACKGROUND_APPS: BackgroundAppOption[] = [
     ramImpactMb: [100, 260],
     defaultAction: 'close',
     note: 'Evita captura oculta e stutter durante testes gráficos.',
-    canRouteToIntel: false,
+    canRouteToIntel: true,
   },
   {
     id: 'nvidia_overlay',
@@ -458,7 +459,7 @@ export const BACKGROUND_APPS: BackgroundAppOption[] = [
     ramImpactMb: [120, 400],
     defaultAction: 'suspend',
     note: 'Suspender interrompe sincronização de disco/CPU sem perder configuração.',
-    canRouteToIntel: false,
+    canRouteToIntel: true,
   },
   {
     id: 'vscode',
@@ -610,6 +611,7 @@ export function getDefaultConfig(prev?: Partial<GameModeConfig>): GameModeConfig
     gracefulCloseSeconds: 5,
     customCloseProcesses: prev?.customCloseProcesses ?? [],
     customSuspendProcesses: prev?.customSuspendProcesses ?? [],
+    customGpuPrefs: prev?.customGpuPrefs ?? {},
     refreshIntervalSec: prev?.refreshIntervalSec ?? 4,
     startMinimized: prev?.startMinimized ?? true,
     autoRestoreOnExit: prev?.autoRestoreOnExit ?? true,
@@ -756,8 +758,94 @@ export function gpuTargetToPref(target: GpuTarget): 0 | 1 | 2 {
   return 0;
 }
 
-export function gpuTargetLabel(target: GpuTarget): string {
-  if (target === 'rtx3060') return 'GPU Dedicada';
-  if (target === 'intel') return 'GPU Integrada';
+export function gpuTargetLabel(
+  target: GpuTarget,
+  gpus?: Array<{ name: string; kind: 'dedicated' | 'integrated' | 'other' }>
+): string {
+  if (target === 'rtx3060') {
+    const dedicated = gpus?.find((g) => g.kind === 'dedicated');
+    return dedicated ? dedicated.name : 'GPU Dedicada';
+  }
+  if (target === 'intel') {
+    const integrated = gpus?.find((g) => g.kind === 'integrated');
+    return integrated ? integrated.name : 'GPU Integrada';
+  }
   return 'Windows (Auto)';
+}
+
+export function buildGpuDropdownOptions(
+  gpus?: Array<{ name: string; kind: 'dedicated' | 'integrated' | 'other' }>
+): Array<{ value: GpuTarget; label: string; detected: boolean }> {
+  const dedicated = gpus?.find((g) => g.kind === 'dedicated');
+  const integrated = gpus?.find((g) => g.kind === 'integrated');
+  const hasScan = Boolean(gpus && gpus.length > 0);
+  return [
+    {
+      value: 'rtx3060',
+      label: dedicated
+        ? `${dedicated.name} (Dedicada)`
+        : 'Placa dedicada (Alto desempenho)',
+      detected: !hasScan || Boolean(dedicated),
+    },
+    {
+      value: 'intel',
+      label: integrated
+        ? `${integrated.name} (Integrada)`
+        : hasScan
+          ? 'GPU integrada (não detectada agora)'
+          : 'GPU integrada (Economia)',
+      detected: !hasScan || Boolean(integrated),
+    },
+    {
+      value: 'auto',
+      label: 'Padrão do Windows',
+      detected: true,
+    },
+  ];
+}
+
+const NON_ROUTABLE_PROCESSES = new Set([
+  'system',
+  'idle',
+  'registry',
+  'memory compression',
+  'smss',
+  'csrss',
+  'wininit',
+  'services',
+  'lsass',
+  'lsaiso',
+  'winlogon',
+  'fontdrvhost',
+  'dwm',
+  'sihost',
+  'svchost',
+  'audiodg',
+  'spoolsv',
+  'conhost',
+  'cmd',
+  'powershell',
+  'pwsh',
+  'msmpeng',
+  'mpcmdrun',
+  'securityhealthservice',
+  'securityhealthsystray',
+  'nissrv',
+  'wudfhost',
+  'dllhost',
+  'runtimebroker',
+  'taskhostw',
+  'dashost',
+]);
+
+export function isGpuRoutableProcess(rawName: string): boolean {
+  const key = rawName.trim().replace(/\.exe$/i, '').toLowerCase();
+  if (!key) return false;
+  if (NON_ROUTABLE_PROCESSES.has(key)) return false;
+  if (isProtectedBluetoothName(key)) return false;
+  // Never touch any NVIDIA driver/overlay/helper process
+  if (key.startsWith('nv') || key.includes('nvidia') || key.includes('geforce')) {
+    return false;
+  }
+  return true;
 }

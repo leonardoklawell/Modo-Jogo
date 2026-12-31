@@ -12,14 +12,18 @@ import {
 import {
   CRITICAL_SYSTEM_PROCESSES,
   GameModeConfig,
+  GpuTarget,
   REFINEMENT_QUESTIONS,
+  buildGpuDropdownOptions,
+  isGpuRoutableProcess,
 } from '../data/optimizationData';
+import type { DesktopSystemTotals } from '../types/desktop';
 import {
+  DiagnosticPayload,
   PROCESS_RESOURCE_LABELS,
   ParsedProcess,
   ProcessResource,
-  normalizeDesktopProcesses,
-  parseProcessText,
+  parseDiagnosticPayload,
 } from '../utils/processParser';
 import {
   generateDiagnosticCommand,
@@ -29,21 +33,34 @@ import {
 
 interface ProcessAnalyzerPanelProps {
   config: GameModeConfig;
+  parsed: ParsedProcess[];
+  systemTotals?: DesktopSystemTotals;
+  scanning: boolean;
+  parseFeedback: string;
+  onSetFeedback: (msg: string) => void;
+  onScanLive: () => Promise<boolean>;
+  onApplyDiagnostic: (payload: DiagnosticPayload) => void;
   onAddCustomProcess: (name: string, mode: 'close' | 'suspend') => void;
   onRemoveCustomProcess: (name: string, mode: 'close' | 'suspend') => void;
+  onSetCustomGpuPref: (rawNames: string | string[], target: GpuTarget) => void;
 }
 
 type ResourceFilter = 'all' | ProcessResource;
 
 export function ProcessAnalyzerPanel({
   config,
+  parsed,
+  systemTotals,
+  scanning,
+  parseFeedback,
+  onSetFeedback,
+  onScanLive,
+  onApplyDiagnostic,
   onAddCustomProcess,
   onRemoveCustomProcess,
+  onSetCustomGpuPref,
 }: ProcessAnalyzerPanelProps) {
   const [rawText, setRawText] = useState('');
-  const [parsed, setParsed] = useState<ParsedProcess[]>([]);
-  const [parseFeedback, setParseFeedback] = useState('');
-  const [scanning, setScanning] = useState(false);
   const [filter, setFilter] = useState<ResourceFilter>('all');
   const [query, setQuery] = useState('');
   const [showFallback, setShowFallback] = useState(false);
@@ -66,6 +83,18 @@ export function ProcessAnalyzerPanel({
     () => new Set(config.customSuspendProcesses.map((p) => p.toLowerCase())),
     [config.customSuspendProcesses]
   );
+  const detectedGpus = systemTotals?.gpus ?? [];
+  const gpuOptions = useMemo(
+    () => buildGpuDropdownOptions(detectedGpus),
+    [detectedGpus]
+  );
+  const customGpuPrefsByLower = useMemo(() => {
+    const map = new Map<string, GpuTarget>();
+    for (const [k, v] of Object.entries(config.customGpuPrefs ?? {})) {
+      map.set(k.trim().replace(/\.exe$/i, '').toLowerCase(), v);
+    }
+    return map;
+  }, [config.customGpuPrefs]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -77,33 +106,9 @@ export function ProcessAnalyzerPanel({
   }, [parsed, filter, query]);
 
   const handleCaptureLive = async () => {
-    if (!window.modoJogoDesktop?.scanProcesses) {
+    const ok = await onScanLive();
+    if (!ok && !window.modoJogoDesktop?.scanProcesses) {
       setShowFallback(true);
-      setParseFeedback(
-        'A captura direta com um clique funciona no executável Modo-Jogo-RTX.exe. No navegador, use o comando abaixo e cole o resultado.'
-      );
-      return;
-    }
-
-    setScanning(true);
-    setParseFeedback('Lendo VRAM, RAM, CPU e Disco dos processos ativos...');
-    try {
-      const result = await window.modoJogoDesktop.scanProcesses();
-      if (!result.ok) {
-        setParseFeedback(
-          result.error || 'Não foi possível capturar os processos agora.'
-        );
-        return;
-      }
-      const list = normalizeDesktopProcesses(result.processes);
-      setParsed(list);
-      setParseFeedback(
-        `${list.length} processo(s) capturado(s) ao vivo (VRAM, RAM, CPU e Disco em MB/s). Marque os que deseja fechar ou pausar.`
-      );
-    } catch {
-      setParseFeedback('Erro ao comunicar com o leitor de processos do Windows.');
-    } finally {
-      setScanning(false);
     }
   };
 
@@ -113,7 +118,7 @@ export function ProcessAnalyzerPanel({
       setCopiedCmd(kind);
       setTimeout(() => setCopiedCmd(null), 1800);
     } catch {
-      setParseFeedback(
+      onSetFeedback(
         'Não foi possível copiar automaticamente. Selecione o texto do comando.'
       );
     }
@@ -122,21 +127,21 @@ export function ProcessAnalyzerPanel({
   const handleAnalyze = (textOverride?: string) => {
     const source = textOverride ?? rawText;
     if (!source.trim()) {
-      setParsed([]);
-      setParseFeedback(
+      onApplyDiagnostic({ processes: [] });
+      onSetFeedback(
         'Cole o resultado do comando, uma lista CSV/TXT ou use a captura direta no .exe.'
       );
       return;
     }
-    const items = parseProcessText(source);
-    setParsed(items);
-    if (items.length === 0) {
-      setParseFeedback(
+    const payload = parseDiagnosticPayload(source);
+    onApplyDiagnostic(payload);
+    if (payload.processes.length === 0) {
+      onSetFeedback(
         'Não foi possível identificar nomes de processos no texto colado.'
       );
     } else {
-      setParseFeedback(
-        `${items.length} processo(s) classificado(s) localmente (VRAM, RAM, CPU e Disco).`
+      onSetFeedback(
+        `${payload.processes.length} processo(s) classificado(s) com dados reais (VRAM, RAM, CPU e Disco).`
       );
     }
   };
@@ -195,21 +200,25 @@ export function ProcessAnalyzerPanel({
     const clean = sanitizeProcessName(customInput);
     if (!clean) return;
     if (CRITICAL_SYSTEM_PROCESSES.has(clean.toLowerCase())) {
-      setParseFeedback(
+      onSetFeedback(
         `"${clean}" é protegido pelo Windows e não pode ser adicionado.`
       );
       return;
     }
     onAddCustomProcess(clean, customMode);
     setCustomInput('');
-    setParseFeedback(
+    onSetFeedback(
       `"${clean}" adicionado na lista para ${customMode === 'close' ? 'fechar' : 'pausar'}.`
     );
   };
 
   const formatMetrics = (proc: ParsedProcess) => {
     const parts: string[] = [];
-    if (proc.vramMb > 0) parts.push(`VRAM ${proc.vramMb.toFixed(0)} MB`);
+    if (proc.vramUnavailable) {
+      parts.push('VRAM N/D (WDDM)');
+    } else if (proc.vramMb > 0) {
+      parts.push(`VRAM ${proc.vramMb.toFixed(0)} MB`);
+    }
     parts.push(`RAM ${proc.ramMb.toFixed(0)} MB`);
     if (proc.cpuPct > 0) parts.push(`CPU ${proc.cpuPct.toFixed(1)}%`);
     if (proc.diskMbSec > 0) {
@@ -264,6 +273,45 @@ export function ProcessAnalyzerPanel({
 
       {parseFeedback && (
         <p className="text-xs font-medium text-[#34D399]">{parseFeedback}</p>
+      )}
+
+      {systemTotals && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border border-[#1E2530] bg-[#12161E] px-4 py-3 text-xs text-[#94A3B8]">
+          {systemTotals.gpuVramUsedMb !== null && systemTotals.gpuVramTotalMb !== null && (
+            <span>
+              VRAM real da GPU:{' '}
+              <strong className="font-mono font-semibold text-[#F1F5F9] tabular-nums">
+                {systemTotals.gpuVramUsedMb} / {systemTotals.gpuVramTotalMb} MB
+              </strong>{' '}
+              ({systemTotals.gpuVramFreeMb ?? 0} MB livres)
+            </span>
+          )}
+          <span>
+            RAM em uso:{' '}
+            <strong className="font-mono font-semibold text-[#F1F5F9] tabular-nums">
+              {systemTotals.ramUsedGb.toFixed(1)} / {systemTotals.ramTotalGb.toFixed(1)} GB
+            </strong>
+          </span>
+          <span>
+            CPU total:{' '}
+            <strong className="font-mono font-semibold text-[#F1F5F9] tabular-nums">
+              {systemTotals.cpuPct.toFixed(1)}%
+            </strong>
+          </span>
+          {detectedGpus.length > 0 && (
+            <span>
+              Placas:{' '}
+              <strong className="font-medium text-[#CBD5E1]">
+                {detectedGpus.map((g) => g.name).join(' · ')}
+              </strong>
+            </span>
+          )}
+          {systemTotals.gpuCount === 1 && (
+            <span className="text-[#F59E0B]">
+              1 GPU ativa agora (você já pode pré-selecionar a integrada; ao religá-la, atualize a leitura).
+            </span>
+          )}
+        </div>
       )}
 
       {/* Optional fallback for browser mode */}
@@ -451,12 +499,14 @@ export function ProcessAnalyzerPanel({
                   const inClose = closeLower.has(key);
                   const inSuspend = suspendLower.has(key);
                   const checked = inClose || inSuspend;
+                  const canRouteGpu = isGpuRoutableProcess(proc.name);
+                  const currentGpuPref = customGpuPrefsByLower.get(key) ?? 'auto';
 
                   return (
                     <div
                       key={proc.name}
                       className={`flex items-start gap-3.5 px-4 py-3 transition-colors ${
-                        proc.isCritical
+                        proc.isCritical && !canRouteGpu
                           ? 'opacity-65'
                           : 'hover:bg-[#171D28]'
                       }`}
@@ -508,6 +558,22 @@ export function ProcessAnalyzerPanel({
                                   ? 'Protegido (sistema/NVIDIA)'
                                   : 'Opcional'}
                             </span>
+                            {key === 'explorer' && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>
+                                  Use a opção &quot;Pausar Explorer.exe&quot; no card VRAM (volta ao sair)
+                                </span>
+                              </>
+                            )}
+                            {key === 'dwm' && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>
+                                  Valor real por processo indisponível no driver WDDM (use o total real da GPU acima)
+                                </span>
+                              </>
+                            )}
                             {proc.alreadyTrackedLabel && (
                               <>
                                 <span aria-hidden="true">·</span>
@@ -518,37 +584,65 @@ export function ProcessAnalyzerPanel({
                             )}
                           </div>
 
-                          {checked && !proc.isCritical && (
-                            <div className="flex items-center gap-2 shrink-0 text-[11px] font-medium">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onAddCustomProcess(proc.name, 'close')
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {checked && !proc.isCritical && (
+                              <div className="flex items-center gap-2 shrink-0 text-[11px] font-medium">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onAddCustomProcess(proc.name, 'close')
+                                  }
+                                  className={`cursor-pointer ${
+                                    inClose
+                                      ? 'text-[#34D399] underline underline-offset-2'
+                                      : 'text-[#8A99AE] hover:text-white'
+                                  }`}
+                                >
+                                  Fechar
+                                </button>
+                                <span className="text-[#334155]">·</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onAddCustomProcess(proc.name, 'suspend')
+                                  }
+                                  className={`cursor-pointer ${
+                                    inSuspend
+                                      ? 'text-[#34D399] underline underline-offset-2'
+                                      : 'text-[#8A99AE] hover:text-white'
+                                  }`}
+                                >
+                                  Pausar
+                                </button>
+                              </div>
+                            )}
+                            {canRouteGpu && (
+                              <select
+                                value={currentGpuPref}
+                                onChange={(e) =>
+                                  onSetCustomGpuPref(
+                                    proc.name,
+                                    e.target.value as GpuTarget
+                                  )
                                 }
-                                className={`cursor-pointer ${
-                                  inClose
-                                    ? 'text-[#34D399] underline underline-offset-2'
-                                    : 'text-[#8A99AE] hover:text-white'
+                                title={`Definir GPU preferida para ${proc.name}`}
+                                aria-label={`GPU para ${proc.name}`}
+                                className={`rounded-md border px-2 py-1 text-[11px] focus:border-[#10B981] focus:outline-none ${
+                                  currentGpuPref === 'intel'
+                                    ? 'border-[#10B981]/50 bg-[#0F1F1A] text-[#34D399]'
+                                    : currentGpuPref === 'rtx3060'
+                                      ? 'border-[#38BDF8]/40 bg-[#0F1A24] text-[#7DD3FC]'
+                                      : 'border-[#283141] bg-[#0C0F14] text-[#CBD5E1]'
                                 }`}
                               >
-                                Fechar
-                              </button>
-                              <span className="text-[#334155]">·</span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onAddCustomProcess(proc.name, 'suspend')
-                                }
-                                className={`cursor-pointer ${
-                                  inSuspend
-                                    ? 'text-[#34D399] underline underline-offset-2'
-                                    : 'text-[#8A99AE] hover:text-white'
-                                }`}
-                              >
-                                Pausar
-                              </button>
-                            </div>
-                          )}
+                                {gpuOptions.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.value === 'auto' ? 'GPU: Padrão' : opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
                         </div>
                       </div>
                     </div>

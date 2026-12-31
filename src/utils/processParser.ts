@@ -1,5 +1,9 @@
 import { BACKGROUND_APPS, CRITICAL_SYSTEM_PROCESSES, isProtectedBluetoothName } from '../data/optimizationData';
-import type { DesktopProcessRaw } from '../types/desktop';
+import type {
+  DesktopProcessRaw,
+  DesktopServiceUsage,
+  DesktopSystemTotals,
+} from '../types/desktop';
 
 export type ProcessResource = 'vram' | 'ram' | 'cpu' | 'disk';
 
@@ -7,6 +11,7 @@ export interface ParsedProcess {
   name: string;
   ramMb: number;
   vramMb: number;
+  vramUnavailable?: boolean;
   cpuPct: number;
   diskMbSec: number;
   count: number;
@@ -15,6 +20,12 @@ export interface ParsedProcess {
   categories: ProcessResource[];
   safety: 'seguro' | 'opcional' | 'protegido';
   alreadyTrackedLabel?: string;
+}
+
+export interface DiagnosticPayload {
+  processes: ParsedProcess[];
+  systemTotals?: DesktopSystemTotals;
+  services?: DesktopServiceUsage[];
 }
 
 export const PROCESS_RESOURCE_LABELS: Record<ProcessResource, string> = {
@@ -139,6 +150,7 @@ function buildParsedProcess(
     name: string;
     ramMb: number;
     vramMb: number;
+    vramUnavailable?: boolean;
     cpuPct: number;
     diskMbSec: number;
     count: number;
@@ -151,7 +163,8 @@ function buildParsedProcess(
   const alreadyTrackedLabel = trackedByProc.get(key);
 
   const ramMb = Math.max(0, Math.round(item.ramMb * 10) / 10);
-  const vramMb = Math.max(0, Math.round(item.vramMb * 10) / 10);
+  const vramUnavailable = Boolean(item.vramUnavailable);
+  const vramMb = vramUnavailable ? 0 : Math.max(0, Math.round(item.vramMb * 10) / 10);
   const cpuPct = Math.max(0, Math.min(100, Math.round(item.cpuPct * 10) / 10));
   const diskMbSec = Math.max(0, Math.round(item.diskMbSec * 100) / 100);
 
@@ -172,6 +185,7 @@ function buildParsedProcess(
     name: item.name,
     ramMb,
     vramMb,
+    vramUnavailable,
     cpuPct,
     diskMbSec,
     count: Math.max(1, Math.round(item.count || 1)),
@@ -203,6 +217,7 @@ export function normalizeDesktopProcesses(rawList: DesktopProcessRaw[]): ParsedP
           name: normalizeProcName(item.name),
           ramMb: Number(item.ramMb) || 0,
           vramMb: Number(item.vramMb) || 0,
+          vramUnavailable: Boolean(item.vramUnavailable),
           cpuPct: Number(item.cpuPct) || 0,
           diskMbSec: Number(item.diskMbSec) || 0,
           count: Number(item.count) || 1,
@@ -213,6 +228,32 @@ export function normalizeDesktopProcesses(rawList: DesktopProcessRaw[]): ParsedP
   return sortProcesses(mapped);
 }
 
+export function parseDiagnosticPayload(input: string): DiagnosticPayload {
+  const trimmed = input.trim();
+  if (!trimmed) return { processes: [] };
+
+  if (trimmed.startsWith('{')) {
+    try {
+      const obj = JSON.parse(trimmed) as {
+        processes?: DesktopProcessRaw[];
+        systemTotals?: DesktopSystemTotals;
+        services?: DesktopServiceUsage[];
+      };
+      if (Array.isArray(obj.processes)) {
+        return {
+          processes: normalizeDesktopProcesses(obj.processes),
+          systemTotals: obj.systemTotals,
+          services: Array.isArray(obj.services) ? obj.services : undefined,
+        };
+      }
+    } catch {
+      // Fall through to legacy parser
+    }
+  }
+
+  return { processes: parseProcessText(trimmed) };
+}
+
 export function parseProcessText(input: string): ParsedProcess[] {
   const trimmed = input.trim();
   if (!trimmed) return [];
@@ -220,8 +261,14 @@ export function parseProcessText(input: string): ParsedProcess[] {
   // 1. JSON format (from Electron IPC or upgraded PowerShell diagnostic command)
   if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
     try {
-      const json = JSON.parse(trimmed) as DesktopProcessRaw | DesktopProcessRaw[];
-      const arr = Array.isArray(json) ? json : [json];
+      const json = JSON.parse(trimmed) as
+        | DesktopProcessRaw
+        | DesktopProcessRaw[]
+        | { processes?: DesktopProcessRaw[] };
+      if (json && typeof json === 'object' && 'processes' in json && Array.isArray(json.processes)) {
+        return normalizeDesktopProcesses(json.processes);
+      }
+      const arr = Array.isArray(json) ? json : [json as DesktopProcessRaw];
       if (arr.length > 0 && typeof arr[0]?.name === 'string') {
         return normalizeDesktopProcesses(arr);
       }
